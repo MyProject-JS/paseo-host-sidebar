@@ -26,8 +26,6 @@ export const hostSidebarSettingsSchema = z.object({
   selectedHostId: z.string().default(ALL_HOSTS_TAB_ID),
   collapsedHostIds: z.array(z.string()).default([]),
   collapsedProjectKeys: z.array(z.string()).default([]),
-  groupByProject: z.boolean().default(true),
-  onlyActive: z.boolean().default(false),
 });
 
 export type HostSidebarSettingsValues = z.infer<typeof hostSidebarSettingsSchema>;
@@ -44,7 +42,7 @@ export const hostSidebarSettings = defineSettings({
 
 export type HostBadgeTone = "danger" | "warning" | "accent" | "muted";
 
-export interface HostLiveCounts {
+export interface LiveCounts {
   readonly totalCount: number;
   readonly attentionCount: number;
   readonly failedCount: number;
@@ -52,7 +50,7 @@ export interface HostLiveCounts {
   readonly badgeTone: HostBadgeTone;
 }
 
-export const EMPTY_HOST_COUNTS: HostLiveCounts = Object.freeze({
+export const EMPTY_COUNTS: LiveCounts = Object.freeze({
   totalCount: 0,
   attentionCount: 0,
   failedCount: 0,
@@ -149,44 +147,6 @@ export function compareWorkspaces(
   return labelA.localeCompare(labelB);
 }
 
-/** 검색어 및 '진행·대기만' 필터 일치 여부를 검사합니다. */
-export function matchesWorkspaceFilter(
-  ws: Pick<
-    PluginWorkspaceSnapshot,
-    | "background"
-    | "archivingAt"
-    | "indicator"
-    | "title"
-    | "name"
-    | "projectDisplayName"
-    | "branch"
-    | "directory"
-    | "labels"
-  >,
-  options: {
-    readonly searchQuery: string;
-    readonly onlyActive: boolean;
-    readonly hostLabel?: string;
-  },
-): boolean {
-  if (!isVisibleWorkspace(ws)) return false;
-  if (options.onlyActive && !isActiveWorkspace(ws)) return false;
-
-  const query = options.searchQuery.trim().toLowerCase();
-  if (!query) return true;
-
-  const haystacks = [
-    ws.title,
-    ws.name,
-    ws.projectDisplayName,
-    ws.branch,
-    ws.directory,
-    options.hostLabel,
-    ...ws.labels,
-  ];
-  return haystacks.some((value) => Boolean(value && value.toLowerCase().includes(query)));
-}
-
 /**
  * 오래 활동이 없어 접어 둘 작업인지 판별합니다.
  * 고정했거나 진행·확인 중이거나 활동 시각을 알 수 없는 작업은 접지 않습니다.
@@ -240,30 +200,28 @@ export function resolveOrderedHosts(
     .map((entry) => entry.host);
 }
 
-/** 호스트별 상태 집계용 그룹 키 목록을 생성합니다. */
-export function getHostStatGroupKeys(
-  ws: Pick<PluginWorkspaceSnapshot, "hostId" | "indicator">,
+/** PC와 폴더 단위의 상태 집계용 그룹 키 목록을 생성합니다. */
+export function getStatGroupKeys(
+  ws: Pick<PluginWorkspaceSnapshot, "hostId" | "projectId" | "indicator">,
 ): readonly string[] {
-  const keys = [`total:${ws.hostId}`];
-  if (ws.indicator === "failed") {
-    keys.push(`failed:${ws.hostId}`, `attention:${ws.hostId}`);
-  } else if (isAttentionIndicator(ws.indicator)) {
-    keys.push(`attention:${ws.hostId}`);
-  } else if (isRunningIndicator(ws.indicator)) {
-    keys.push(`running:${ws.hostId}`);
-  }
-  return keys;
+  const stats = ["total"];
+  if (ws.indicator === "failed") stats.push("failed");
+  if (isAttentionIndicator(ws.indicator)) stats.push("attention");
+  if (isRunningIndicator(ws.indicator)) stats.push("running");
+
+  const scopes = [ws.hostId, makeProjectGroupKey(ws.hostId, ws.projectId)];
+  return scopes.flatMap((scope) => stats.map((stat) => `${stat}:${scope}`));
 }
 
-/** 그룹 키별 카운트 맵으로부터 특정 호스트의 요약 배지 정보를 계산합니다. */
-export function computeHostLiveCounts(
-  hostId: string,
+/** scopeKey는 PC ID이거나 makeProjectGroupKey로 만든 폴더 키입니다. */
+export function computeLiveCounts(
+  scopeKey: string,
   countByGroupKey: ReadonlyMap<string, number>,
-): HostLiveCounts {
-  const totalCount = countByGroupKey.get(`total:${hostId}`) ?? 0;
-  const attentionCount = countByGroupKey.get(`attention:${hostId}`) ?? 0;
-  const failedCount = countByGroupKey.get(`failed:${hostId}`) ?? 0;
-  const runningCount = countByGroupKey.get(`running:${hostId}`) ?? 0;
+): LiveCounts {
+  const totalCount = countByGroupKey.get(`total:${scopeKey}`) ?? 0;
+  const attentionCount = countByGroupKey.get(`attention:${scopeKey}`) ?? 0;
+  const failedCount = countByGroupKey.get(`failed:${scopeKey}`) ?? 0;
+  const runningCount = countByGroupKey.get(`running:${scopeKey}`) ?? 0;
 
   let badgeTone: HostBadgeTone = "muted";
   if (failedCount > 0) {
@@ -303,57 +261,28 @@ export function parseProjectGroupKey(groupKey: string): {
   };
 }
 
-export function getHostStatusLabelKo(status: HostConnectionStatus): string {
-  switch (status) {
-    case "online":
-      return "온라인";
-    case "connecting":
-      return "연결 중";
-    case "error":
-      return "연결 오류";
-    case "idle":
-      return "대기";
-    case "offline":
-    default:
-      return "오프라인";
-  }
+/** 쉬는 작업이면 null을 반환합니다. */
+export function getIndicatorTone(indicator: WorkspaceIndicator): HostBadgeTone | null {
+  if (indicator === "failed") return "danger";
+  if (isAttentionIndicator(indicator)) return "warning";
+  if (isRunningIndicator(indicator)) return "accent";
+  return null;
 }
 
-export function getWorkspaceBadgeMeta(
-  indicator: WorkspaceIndicator,
-  indicatorLabel: string | null,
-): { label: string; tone: HostBadgeTone } | null {
-  switch (indicator) {
-    case "needs_input":
-      return { label: indicatorLabel || "입력 대기", tone: "warning" };
-    case "failed":
-      return { label: indicatorLabel || "오류", tone: "danger" };
-    case "attention":
-      return { label: indicatorLabel || "확인", tone: "warning" };
-    case "running":
-      return { label: indicatorLabel || "실행 중", tone: "accent" };
-    case "waiting":
-      return { label: indicatorLabel || "대기 중", tone: "accent" };
-    case "done":
-    default:
-      return null;
-  }
+export interface RelativeTime {
+  readonly unit: "now" | "minutes" | "hours" | "days" | "months";
+  readonly n: number;
 }
 
-/** 모바일 한 줄 메타 표시용 짧은 한국어 상대 시간 포맷터. */
-export function formatRelativeTimeKo(
-  ts: number,
-  nowMs: number,
-): string | null {
+/** 시각을 알 수 없으면 null을 반환합니다. */
+export function getRelativeTime(ts: number, nowMs: number): RelativeTime | null {
   if (ts <= 0) return null;
-  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 60) return "방금";
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}분 전`;
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}시간 전`;
-  const diffDay = Math.floor(diffHour / 24);
-  if (diffDay < 30) return `${diffDay}일 전`;
-  const diffMonth = Math.floor(diffDay / 30);
-  return `${diffMonth}개월 전`;
+  const minutes = Math.floor(Math.max(0, nowMs - ts) / 60_000);
+  if (minutes < 1) return { unit: "now", n: 0 };
+  if (minutes < 60) return { unit: "minutes", n: minutes };
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return { unit: "hours", n: hours };
+  const days = Math.floor(hours / 24);
+  if (days < 30) return { unit: "days", n: days };
+  return { unit: "months", n: Math.floor(days / 30) };
 }

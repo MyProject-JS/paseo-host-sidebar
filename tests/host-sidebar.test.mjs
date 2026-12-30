@@ -116,61 +116,41 @@ test("compareWorkspaces prioritizes needs_input > failed > running > pinned > re
   );
 });
 
-test("getHostStatGroupKeys and computeHostLiveCounts calculate tones accurately", () => {
+test("live counts are computed per PC and per folder", () => {
   const counts = new Map();
   const sample = [
-    { hostId: "srv_a", indicator: "needs_input" },
-    { hostId: "srv_a", indicator: "running" },
-    { hostId: "srv_a", indicator: "done" },
-    { hostId: "srv_b", indicator: "failed" },
+    { hostId: "srv_a", projectId: "p1", indicator: "needs_input" },
+    { hostId: "srv_a", projectId: "p1", indicator: "running" },
+    { hostId: "srv_a", projectId: null, indicator: "done" },
+    { hostId: "srv_b", projectId: "p1", indicator: "failed" },
   ];
   for (const ws of sample) {
-    for (const key of mod.getHostStatGroupKeys(ws)) {
+    for (const key of mod.getStatGroupKeys(ws)) {
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
   }
-
-  const hostA = mod.computeHostLiveCounts("srv_a", counts);
-  assert.equal(hostA.totalCount, 3);
-  assert.equal(hostA.attentionCount, 1);
-  assert.equal(hostA.runningCount, 1);
-  assert.equal(hostA.badgeTone, "warning");
-
-  const hostB = mod.computeHostLiveCounts("srv_b", counts);
-  assert.equal(hostB.totalCount, 1);
-  assert.equal(hostB.failedCount, 1);
-  assert.equal(hostB.badgeTone, "danger");
-});
-
-test("matchesWorkspaceFilter filters background, archiving, onlyActive, and search queries", () => {
-  const ws = {
-    background: false,
-    archivingAt: null,
-    indicator: "done",
-    title: "화면 테스트",
-    name: "ui-test",
-    projectDisplayName: "sample-project",
-    branch: "main",
-    directory: "C:\\sample-project",
-    labels: ["sample"],
+  const summary = (scopeKey) => {
+    const c = mod.computeLiveCounts(scopeKey, counts);
+    return [c.totalCount, c.attentionCount, c.failedCount, c.runningCount, c.badgeTone];
   };
 
-  assert.equal(
-    mod.matchesWorkspaceFilter(ws, { searchQuery: "화면", onlyActive: false }),
-    true,
-  );
-  assert.equal(
-    mod.matchesWorkspaceFilter(ws, { searchQuery: "home-pc", onlyActive: false, hostLabel: "HOME-PC" }),
-    true,
-  );
-  assert.equal(
-    mod.matchesWorkspaceFilter(ws, { searchQuery: "", onlyActive: true }),
-    false,
-  );
-  assert.equal(
-    mod.matchesWorkspaceFilter({ ...ws, background: true }, { searchQuery: "", onlyActive: false }),
-    false,
-  );
+  assert.deepEqual(summary("srv_a"), [3, 1, 0, 1, "warning"]);
+  assert.deepEqual(summary("srv_b"), [1, 1, 1, 0, "danger"]);
+  assert.deepEqual(summary(mod.makeProjectGroupKey("srv_a", "p1")), [2, 1, 0, 1, "warning"]);
+  assert.deepEqual(summary(mod.makeProjectGroupKey("srv_a", null)), [1, 0, 0, 0, "muted"]);
+  assert.deepEqual(summary(mod.makeProjectGroupKey("srv_b", "p1")), [1, 1, 1, 0, "danger"]);
+});
+
+test("settings saved by older versions still load", () => {
+  const saved = {
+    selectedHostId: "srv_a",
+    collapsedHostIds: ["srv_b"],
+    collapsedProjectKeys: ["srv_a::p1"],
+    groupByProject: true,
+    onlyActive: false,
+  };
+  const { groupByProject, onlyActive, ...expected } = saved;
+  assert.deepEqual(mod.hostSidebarSettingsSchema.parse(saved), expected);
 });
 
 test("makeProjectGroupKey and parseProjectGroupKey round-trip safely", () => {
@@ -198,12 +178,14 @@ test("isStaleWorkspace folds only old, unpinned, finished workspaces", () => {
   assert.equal(mod.isStaleWorkspace({ ...old, lastPromptAt: null, createdAt: null }, now), false);
 });
 
-test("formatRelativeTimeKo formats elapsed time and skips unknown times", () => {
+test("getRelativeTime picks a unit and skips unknown times", () => {
   const now = Date.parse("2026-12-30T00:00:00.000Z");
   const minute = 60_000;
-  assert.equal(mod.formatRelativeTimeKo(0, now), null);
-  assert.equal(mod.formatRelativeTimeKo(now - 30_000, now), "방금");
-  assert.equal(mod.formatRelativeTimeKo(now - 5 * minute, now), "5분 전");
-  assert.equal(mod.formatRelativeTimeKo(now - 3 * 60 * minute, now), "3시간 전");
-  assert.equal(mod.formatRelativeTimeKo(now - 8 * 24 * 60 * minute, now), "8일 전");
+  const day = 24 * 60 * minute;
+  assert.equal(mod.getRelativeTime(0, now), null);
+  assert.deepEqual(mod.getRelativeTime(now - minute / 2, now), { unit: "now", n: 0 });
+  assert.deepEqual(mod.getRelativeTime(now - 5 * minute, now), { unit: "minutes", n: 5 });
+  assert.deepEqual(mod.getRelativeTime(now - 180 * minute, now), { unit: "hours", n: 3 });
+  assert.deepEqual(mod.getRelativeTime(now - 8 * day, now), { unit: "days", n: 8 });
+  assert.deepEqual(mod.getRelativeTime(now - 65 * day, now), { unit: "months", n: 2 });
 });

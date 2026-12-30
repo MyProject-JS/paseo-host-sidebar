@@ -1,8 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { usePaseo, useWorkspace, type WorkspaceRef } from "@getpaseo/plugin/client";
+import { usePaseo, useTranslation, useWorkspace, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
+import { messages } from "./messages";
 import type { SidebarStyles } from "./sidebar-styles";
 
 interface WorkspaceMenuProps {
@@ -19,6 +20,7 @@ type Step =
 
 /** 작업을 길게 눌렀을 때 여는 고정·이름 변경·보관 메뉴. */
 export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuProps) {
+  const { t } = useTranslation(messages);
   const ws = useWorkspace(wsRef);
   const paseo = usePaseo();
   const toast = useToast();
@@ -39,7 +41,7 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
     try {
       if ((await action()) !== false) onClose();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "요청을 처리하지 못했습니다.");
+      toast.error(err instanceof Error ? err.message : t("error.request"));
     } finally {
       setBusy(false);
     }
@@ -59,14 +61,14 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
     run(async () => {
       const result = await paseo.workspaces.ref(wsRef).archive({ force });
       if (result.archivedAt !== null) {
-        toast.show("작업을 보관했습니다.", { variant: "success" });
+        toast.show(t("menu.archived"), { variant: "success" });
         return true;
       }
       if (result.warnings?.length) {
         setStep({ kind: "archive", warnings: result.warnings.map((warning) => warning.message) });
         return false;
       }
-      throw new Error(result.error ?? "작업을 보관하지 못했습니다.");
+      throw new Error(result.error ?? t("error.archive"));
     });
 
   const renderAction = (icon: string, label: string, onPress: () => void) => (
@@ -126,7 +128,7 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
 
   const renderButtons = (confirm: ReactNode) => (
     <View style={{ flexDirection: "row", gap: 8 }}>
-      {renderButton("취소", onClose, "neutral")}
+      {renderButton(t("menu.cancel"), onClose, "neutral")}
       {confirm}
     </View>
   );
@@ -136,12 +138,12 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
       case "actions":
         return (
           <View>
-            {renderAction(isPinned ? "PinOff" : "Pin", isPinned ? "고정 해제" : "고정", togglePinned)}
-            {renderAction("Pencil", "이름 변경", () => {
+            {renderAction(isPinned ? "PinOff" : "Pin", t(isPinned ? "menu.unpin" : "menu.pin"), togglePinned)}
+            {renderAction("Pencil", t("menu.rename"), () => {
               setDraftTitle(currentTitle);
               setStep({ kind: "rename" });
             })}
-            {renderAction("Archive", "보관", () => setStep({ kind: "archive", warnings: [] }))}
+            {renderAction("Archive", t("menu.archive"), () => setStep({ kind: "archive", warnings: [] }))}
           </View>
         );
       case "rename":
@@ -149,7 +151,7 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
           <>
             <TextInput
               autoFocus
-              accessibilityLabel="작업 이름"
+              accessibilityLabel={t("menu.nameLabel")}
               defaultValue={currentTitle}
               onChangeText={setDraftTitle}
               style={[
@@ -164,7 +166,12 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
               ]}
             />
             {renderButtons(
-              renderButton("저장", rename, "accent", busy || !nextTitle || nextTitle === currentTitle),
+              renderButton(
+                t("menu.save"),
+                rename,
+                "accent",
+                busy || !nextTitle || nextTitle === currentTitle,
+              ),
             )}
           </>
         );
@@ -173,9 +180,7 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
         return (
           <>
             <Text style={styles.text.workspace}>
-              {hasWarnings
-                ? "보관하면 다음 내용이 중단되거나 사라집니다."
-                : "작업을 목록에서 치우고 터미널을 닫습니다. Paseo가 이 작업용으로 만든 작업 폴더(worktree)는 삭제될 수 있습니다."}
+              {t(hasWarnings ? "menu.archiveWarning" : "menu.archiveNote")}
             </Text>
             {step.warnings.map((message) => (
               <Text key={message} style={[styles.text.workspace, { color: theme.colors.statusDanger }]}>
@@ -183,7 +188,11 @@ export function WorkspaceMenu({ wsRef, theme, styles, onClose }: WorkspaceMenuPr
               </Text>
             ))}
             {renderButtons(
-              renderButton(hasWarnings ? "그래도 보관" : "보관", () => archive(hasWarnings), "danger"),
+              renderButton(
+                t(hasWarnings ? "menu.archiveAnyway" : "menu.archive"),
+                () => archive(hasWarnings),
+                "danger",
+              ),
             )}
           </>
         );
