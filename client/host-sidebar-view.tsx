@@ -1,4 +1,4 @@
-import type { PluginTheme } from "@getpaseo/plugin";
+import type { PluginTheme, PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   useHosts,
   usePaseo,
@@ -22,14 +22,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   ALL_HOSTS_TAB_ID,
+  ATTENTION_TAB_ID,
   compareWorkspaces,
   computeHostLiveCounts,
   DEFAULT_HOST_SIDEBAR_SETTINGS,
   EMPTY_HOST_COUNTS,
+  formatRelativeTimeKo,
   getHostStatGroupKeys,
   getHostStatusLabelKo,
+  getWorkspaceActivityMs,
   getWorkspaceBadgeMeta,
   hostSidebarSettings,
+  isAttentionIndicator,
+  isStaleWorkspace,
   isVisibleWorkspace,
   makeProjectGroupKey,
   parseProjectGroupKey,
@@ -39,6 +44,15 @@ import {
   type HostSidebarSettingsValues,
 } from "../shared/host-sidebar";
 import { createSidebarStyles, getToneColor, type SidebarStyles } from "./sidebar-styles";
+import { WorkspaceMenu } from "./workspace-menu";
+
+const CLOCK_INTERVAL_MS = 60_000;
+const DISCONNECT_GRACE_MS = 5_000;
+const ATTENTION_QUERY = {
+  where: (ws: PluginWorkspaceSnapshot) =>
+    isVisibleWorkspace(ws) && isAttentionIndicator(ws.indicator),
+  orderBy: compareWorkspaces,
+};
 
 function getHostDotColor(status: PluginHostSummary["status"], theme: PluginTheme): string {
   switch (status) {
@@ -55,8 +69,31 @@ function getHostDotColor(status: PluginHostSummary["status"], theme: PluginTheme
   }
 }
 
-function isHostOffline(status: PluginHostSummary["status"]): boolean {
-  return status === "offline" || status === "idle";
+/**
+ * 일정 시간 이상 온라인이 아닌 PC의 ID.
+ * 앱을 다시 열 때처럼 잠깐 끊긴 동안에는 목록이 접히지 않게 합니다.
+ */
+function useDisconnectedHostIds(hosts: readonly PluginHostSummary[]): ReadonlySet<string> {
+  const [disconnectedIds, setDisconnectedIds] = useState<ReadonlySet<string>>(new Set());
+  const offlineKey = JSON.stringify(
+    hosts.filter((host) => host.status !== "online").map((host) => host.serverId),
+  );
+
+  useEffect(() => {
+    const offlineIds: string[] = JSON.parse(offlineKey);
+    setDisconnectedIds((prev) => new Set(offlineIds.filter((id) => prev.has(id))));
+    if (offlineIds.length === 0) return;
+    const timer = setTimeout(() => setDisconnectedIds(new Set(offlineIds)), DISCONNECT_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [offlineKey]);
+
+  return disconnectedIds;
+}
+
+function toggleInSet(values: Iterable<string>, value: string): Set<string> {
+  const next = new Set(values);
+  if (!next.delete(value)) next.add(value);
+  return next;
 }
 
 function StatusDot({
@@ -83,39 +120,47 @@ function StatusDot({
   );
 }
 
-interface WorkspaceItemRowProps {
-  wsRef: WorkspaceRef;
-  theme: PluginTheme;
-  styles: SidebarStyles;
-  isSelected: boolean;
+interface RowContext {
+  readonly theme: PluginTheme;
+  readonly styles: SidebarStyles;
+  readonly nowMs: number;
+  readonly activeWorkspaceKey: string | null;
   onSelectWorkspace(ref: WorkspaceRef): void;
+  onOpenMenu(ref: WorkspaceRef): void;
 }
 
-function WorkspaceItemRow({
-  wsRef,
-  theme,
-  styles,
-  isSelected,
-  onSelectWorkspace,
-}: WorkspaceItemRowProps) {
+interface WorkspaceItemRowProps {
+  wsRef: WorkspaceRef;
+  row: RowContext;
+  /** 여러 PC의 작업을 섞어 보여 줄 때 이름 아래에 PC와 폴더를 표시합니다. */
+  hostLabel?: string;
+}
+
+function WorkspaceItemRow({ wsRef, row, hostLabel }: WorkspaceItemRowProps) {
+  const { theme, styles } = row;
   const ws = useWorkspace(wsRef);
   if (!ws) return null;
 
+  const isSelected = row.activeWorkspaceKey === wsRef.key;
   const title = ws.title || ws.name;
   const badge = getWorkspaceBadgeMeta(ws.indicator, ws.indicatorLabel);
   const toneColor = getToneColor(badge?.tone ?? "muted", theme);
+  const statusText = badge?.label ?? formatRelativeTimeKo(getWorkspaceActivityMs(ws), row.nowMs);
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={badge ? `${title}, ${badge.label}` : title}
       accessibilityState={{ selected: isSelected }}
-      onPress={() => onSelectWorkspace(ws.ref)}
+      accessibilityHint="길게 누르면 고정, 이름 변경, 보관 메뉴가 열립니다."
+      onPress={() => row.onSelectWorkspace(ws.ref)}
+      onLongPress={() => row.onOpenMenu(ws.ref)}
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
         minHeight: styles.rowHeight,
         paddingHorizontal: 8,
+        paddingVertical: hostLabel ? 6 : 0,
         borderRadius: 8,
         backgroundColor: isSelected || pressed ? theme.colors.surface2 : "transparent",
         gap: 8,
@@ -125,18 +170,25 @@ function WorkspaceItemRow({
         <StatusDot color={toneColor} dimmed={badge === null} />
       </View>
 
-      <Text
-        numberOfLines={1}
-        style={[styles.text.workspace, { flex: 1, opacity: isSelected || badge ? 1 : 0.8 }]}
-      >
-        {title}
-      </Text>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text
+          numberOfLines={1}
+          style={[styles.text.workspace, { opacity: isSelected || badge ? 1 : 0.8 }]}
+        >
+          {title}
+        </Text>
+        {hostLabel ? (
+          <Text numberOfLines={1} style={styles.text.meta}>
+            {[hostLabel, ws.projectDisplayName].filter(Boolean).join(" · ")}
+          </Text>
+        ) : null}
+      </View>
 
       {ws.pinnedAt !== null ? (
         <Icon name="Pin" size={12} color={theme.colors.foregroundMuted} />
       ) : null}
-      {badge ? (
-        <Text style={[styles.text.meta, { color: toneColor }]}>{badge.label}</Text>
+      {statusText ? (
+        <Text style={[styles.text.meta, { color: toneColor }]}>{statusText}</Text>
       ) : null}
     </Pressable>
   );
@@ -146,33 +198,36 @@ interface ProjectFolderSectionProps {
   groupKey: string;
   title: string;
   items: readonly WorkspaceRef[];
+  staleKeys: ReadonlySet<string>;
   projectRef: ProjectRef | null;
   hostOnline: boolean;
   collapsed: boolean;
   onToggleCollapse(groupKey: string): void;
   onCreateWorkspace(projectRef: ProjectRef): void;
   creatingProjectKey: string | null;
-  activeWorkspaceKey: string | null;
-  theme: PluginTheme;
-  styles: SidebarStyles;
-  onSelectWorkspace(ref: WorkspaceRef): void;
+  row: RowContext;
 }
 
 function ProjectFolderSection({
   groupKey,
   title,
   items,
+  staleKeys,
   projectRef,
   hostOnline,
   collapsed,
   onToggleCollapse,
   onCreateWorkspace,
   creatingProjectKey,
-  activeWorkspaceKey,
-  theme,
-  styles,
-  onSelectWorkspace,
+  row,
 }: ProjectFolderSectionProps) {
+  const { theme, styles } = row;
+  const [showStale, setShowStale] = useState(false);
+  const isStale = (ref: WorkspaceRef) =>
+    staleKeys.has(ref.key) && ref.key !== row.activeWorkspaceKey;
+  const staleItems = items.filter(isStale);
+  const recentItems = items.filter((ref) => !isStale(ref));
+  const renderRow = (ref: WorkspaceRef) => <WorkspaceItemRow key={ref.key} wsRef={ref} row={row} />;
   const isCreating = projectRef !== null && creatingProjectKey === projectRef.key;
 
   return (
@@ -230,20 +285,46 @@ function ProjectFolderSection({
         ) : null}
       </View>
 
-      {collapsed
-        ? null
-        : items.map((wsRef) => (
-            <WorkspaceItemRow
-              key={wsRef.key}
-              wsRef={wsRef}
-              theme={theme}
-              styles={styles}
-              isSelected={activeWorkspaceKey === wsRef.key}
-              onSelectWorkspace={onSelectWorkspace}
-            />
-          ))}
+      {collapsed ? null : (
+        <>
+          {recentItems.map(renderRow)}
+          {staleItems.length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${title} 이전 작업 ${staleItems.length}개 ${showStale ? "접기" : "펼치기"}`}
+              onPress={() => setShowStale((prev) => !prev)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                minHeight: styles.rowHeight,
+                paddingHorizontal: 8,
+                gap: 8,
+              }}
+            >
+              <View style={{ width: styles.leadingWidth, alignItems: "center" }}>
+                <Icon
+                  name={showStale ? "ChevronDown" : "ChevronRight"}
+                  size={14}
+                  color={theme.colors.foregroundMuted}
+                />
+              </View>
+              <Text style={styles.text.meta}>이전 작업 {staleItems.length}개</Text>
+            </Pressable>
+          ) : null}
+          {showStale ? staleItems.map(renderRow) : null}
+        </>
+      )}
     </View>
   );
+}
+
+function useNowMs(): number {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), CLOCK_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, []);
+  return nowMs;
 }
 
 /** 상단 PC 탭 한 줄과 PC → 폴더 → 작업 순서의 접이식 목록. */
@@ -260,6 +341,9 @@ export function HostSidebarView({
   const paseo = usePaseo();
   const toast = useToast();
 
+  const nowMs = useNowMs();
+  const [menuRef, setMenuRef] = useState<WorkspaceRef | null>(null);
+  const [expandedDisconnectedHosts, setExpandedDisconnectedHosts] = useState<ReadonlySet<string>>(new Set());
   const [creatingProjectKey, setCreatingProjectKey] = useState<string | null>(null);
   const [optimisticPrefs, setOptimisticPrefs] = useState<Partial<HostSidebarSettingsValues>>({});
 
@@ -336,6 +420,8 @@ export function HostSidebarView({
     [configuredHosts, discoveredHostIds],
   );
 
+  const disconnectedHostIds = useDisconnectedHostIds(orderedHosts);
+
   const hostById = useMemo(() => {
     const map = new Map<string, PluginHostSummary>();
     for (const host of orderedHosts) {
@@ -379,7 +465,7 @@ export function HostSidebarView({
   }, [hostCountsById]);
 
   const effectiveSelectedHostId =
-    prefs.selectedHostId !== ALL_HOSTS_TAB_ID && hostById.has(prefs.selectedHostId)
+    prefs.selectedHostId === ATTENTION_TAB_ID || hostById.has(prefs.selectedHostId)
       ? prefs.selectedHostId
       : ALL_HOSTS_TAB_ID;
 
@@ -388,7 +474,8 @@ export function HostSidebarView({
     useMemo(
       () => ({
         hosts:
-          effectiveSelectedHostId === ALL_HOSTS_TAB_ID
+          effectiveSelectedHostId === ALL_HOSTS_TAB_ID ||
+          effectiveSelectedHostId === ATTENTION_TAB_ID
             ? undefined
             : [effectiveSelectedHostId],
         where: isVisibleWorkspace,
@@ -401,6 +488,14 @@ export function HostSidebarView({
       [effectiveSelectedHostId],
     ),
   );
+
+  const attentionRefs = useWorkspaces(ATTENTION_QUERY);
+  const staleQuery = useMemo(
+    () => ({ where: (ws: PluginWorkspaceSnapshot) => isStaleWorkspace(ws, nowMs) }),
+    [nowMs],
+  );
+  const staleRefs = useWorkspaces(staleQuery);
+  const staleKeys = useMemo(() => new Set(staleRefs.map((ref) => ref.key)), [staleRefs]);
 
   const projectGroupsByHostId = useMemo(() => {
     const map = new Map<string, Group<WorkspaceRef>[]>();
@@ -434,13 +529,12 @@ export function HostSidebarView({
   );
 
   const handleToggleHostCollapse = useCallback(
-    (hostId: string) => {
-      const next = new Set(latestPrefsRef.current.collapsedHostIds);
-      if (next.has(hostId)) {
-        next.delete(hostId);
-      } else {
-        next.add(hostId);
+    (hostId: string, isOffline: boolean) => {
+      if (isOffline) {
+        setExpandedDisconnectedHosts((prev) => toggleInSet(prev, hostId));
+        return;
       }
+      const next = toggleInSet(latestPrefsRef.current.collapsedHostIds, hostId);
       updatePrefs({ collapsedHostIds: Array.from(next) });
     },
     [updatePrefs],
@@ -448,12 +542,7 @@ export function HostSidebarView({
 
   const handleToggleProjectCollapse = useCallback(
     (groupKey: string) => {
-      const next = new Set(latestPrefsRef.current.collapsedProjectKeys);
-      if (next.has(groupKey)) {
-        next.delete(groupKey);
-      } else {
-        next.add(groupKey);
-      }
+      const next = toggleInSet(latestPrefsRef.current.collapsedProjectKeys, groupKey);
       updatePrefs({ collapsedProjectKeys: Array.from(next) });
     },
     [updatePrefs],
@@ -516,7 +605,9 @@ export function HostSidebarView({
   const renderHostTab = (id: string, label: string, host: PluginHostSummary | null) => {
     const selected = effectiveSelectedHostId === id;
     const counts = host ? (hostCountsById.get(id) ?? EMPTY_HOST_COUNTS) : globalCounts;
-    const alertCount = counts.attentionCount || counts.runningCount;
+    // 전체 합계는 '확인 필요' 탭에 표시하므로 '전체' 탭에는 숫자를 붙이지 않습니다.
+    const alertCount =
+      id === ALL_HOSTS_TAB_ID ? 0 : counts.attentionCount || (host ? counts.runningCount : 0);
 
     return (
       <Pressable
@@ -538,7 +629,7 @@ export function HostSidebarView({
         {host ? (
           <StatusDot
             color={getHostDotColor(host.status, theme)}
-            hollow={isHostOffline(host.status)}
+            hollow={disconnectedHostIds.has(host.serverId)}
           />
         ) : null}
         <Text
@@ -560,6 +651,15 @@ export function HostSidebarView({
     );
   };
 
+  const row: RowContext = {
+    theme,
+    styles,
+    nowMs,
+    activeWorkspaceKey: active.workspace?.key ?? null,
+    onSelectWorkspace: handleSelectWorkspace,
+    onOpenMenu: setMenuRef,
+  };
+
   const renderHostFolders = (host: PluginHostSummary) => (
     <View style={{ gap: 6 }}>
       {(projectGroupsByHostId.get(host.serverId) ?? []).map((group) => (
@@ -568,16 +668,14 @@ export function HostSidebarView({
           groupKey={group.key}
           title={group.title ?? "기타 작업"}
           items={group.items}
+          staleKeys={staleKeys}
           projectRef={projectRefByGroupKey.get(group.key) ?? null}
           hostOnline={host.status === "online"}
           collapsed={collapsedProjectSet.has(group.key)}
           onToggleCollapse={handleToggleProjectCollapse}
           onCreateWorkspace={handleCreateWorkspaceInProject}
           creatingProjectKey={creatingProjectKey}
-          activeWorkspaceKey={active.workspace?.key ?? null}
-          theme={theme}
-          styles={styles}
-          onSelectWorkspace={handleSelectWorkspace}
+          row={row}
         />
       ))}
     </View>
@@ -592,8 +690,10 @@ export function HostSidebarView({
   const renderHostSection = (host: PluginHostSummary, index: number) => {
     const counts = hostCountsById.get(host.serverId) ?? EMPTY_HOST_COUNTS;
     const isEmpty = counts.totalCount === 0;
-    const isCollapsed = collapsedHostSet.has(host.serverId);
-    const isOffline = isHostOffline(host.status);
+    const isOffline = disconnectedHostIds.has(host.serverId);
+    const isCollapsed = isOffline
+      ? !expandedDisconnectedHosts.has(host.serverId)
+      : collapsedHostSet.has(host.serverId);
 
     return (
       <View
@@ -608,7 +708,7 @@ export function HostSidebarView({
           accessibilityRole="button"
           accessibilityLabel={`${host.label} ${isCollapsed ? "펼치기" : "접기"}`}
           disabled={isEmpty}
-          onPress={() => handleToggleHostCollapse(host.serverId)}
+          onPress={() => handleToggleHostCollapse(host.serverId, isOffline)}
           style={{
             flexDirection: "row",
             alignItems: "center",
@@ -657,10 +757,21 @@ export function HostSidebarView({
 
   const renderList = () => {
     if (orderedHosts.length === 0) return renderEmptyMessage("연결된 PC가 없습니다.");
+    if (effectiveSelectedHostId === ATTENTION_TAB_ID) {
+      if (attentionRefs.length === 0) return renderEmptyMessage("확인할 작업이 없습니다.");
+      return attentionRefs.map((ref) => (
+        <WorkspaceItemRow
+          key={ref.key}
+          wsRef={ref}
+          row={row}
+          hostLabel={hostById.get(ref.hostId)?.label ?? ref.hostId}
+        />
+      ));
+    }
     if (!selectedHost) return orderedHosts.map(renderHostSection);
     if (projectGroupsByHostId.has(selectedHost.serverId)) return renderHostFolders(selectedHost);
     return renderEmptyMessage(
-      isHostOffline(selectedHost.status) ? "PC가 꺼져 있습니다." : "열린 작업이 없습니다.",
+      selectedHost.status !== "online" ? "PC에 연결되어 있지 않습니다." : "열린 작업이 없습니다.",
     );
   };
 
@@ -680,6 +791,7 @@ export function HostSidebarView({
           contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
         >
           {renderHostTab(ALL_HOSTS_TAB_ID, "전체", null)}
+          {renderHostTab(ATTENTION_TAB_ID, "확인 필요", null)}
           {orderedHosts.map((host) => renderHostTab(host.serverId, host.label, host))}
         </ScrollView>
       </View>
@@ -695,6 +807,16 @@ export function HostSidebarView({
       >
         {renderList()}
       </ScrollView>
+
+      {menuRef ? (
+        <WorkspaceMenu
+          key={menuRef.key}
+          wsRef={menuRef}
+          theme={theme}
+          styles={styles}
+          onClose={() => setMenuRef(null)}
+        />
+      ) : null}
     </View>
   );
 }

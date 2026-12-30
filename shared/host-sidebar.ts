@@ -15,6 +15,8 @@ export interface HostSummaryItem {
 
 export const HOST_SIDEBAR_VIEW_ID = "by-host";
 export const ALL_HOSTS_TAB_ID = "all";
+export const ATTENTION_TAB_ID = "attention";
+const STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 export const NO_PROJECT_ID = "__no_project__";
 
 /**
@@ -185,25 +187,26 @@ export function matchesWorkspaceFilter(
   return haystacks.some((value) => Boolean(value && value.toLowerCase().includes(query)));
 }
 
-function getHostStatusOrder(status: HostConnectionStatus): number {
-  switch (status) {
-    case "online":
-      return 0;
-    case "connecting":
-      return 1;
-    case "error":
-      return 2;
-    case "idle":
-      return 3;
-    case "offline":
-    default:
-      return 4;
-  }
+/**
+ * 오래 활동이 없어 접어 둘 작업인지 판별합니다.
+ * 고정했거나 진행·확인 중이거나 활동 시각을 알 수 없는 작업은 접지 않습니다.
+ */
+export function isStaleWorkspace(
+  ws: Pick<
+    PluginWorkspaceSnapshot,
+    "indicator" | "pinnedAt" | "lastPromptAt" | "statusEnteredAt" | "createdAt"
+  >,
+  nowMs: number,
+): boolean {
+  if (ws.pinnedAt !== null || isActiveWorkspace(ws)) return false;
+  const activityMs = getWorkspaceActivityMs(ws);
+  return activityMs > 0 && nowMs - activityMs > STALE_AFTER_MS;
 }
 
 /**
  * 앱에 등록된 호스트 목록(꺼진 PC 포함)과 워크스페이스에서 발견된 호스트 ID를 병합·정렬합니다.
- * 온라인 PC를 앞쪽에 배치하고 동일 상태 내에서는 기존 등록 순서를 유지합니다.
+ * 온라인 PC를 앞에 두고 나머지는 등록 순서를 유지합니다. 꺼진 PC는 '연결 중'과 '연결 오류'를
+ * 오가므로 둘을 구분해 정렬하면 순서가 계속 바뀝니다.
  */
 export function resolveOrderedHosts(
   configuredHosts: readonly HostSummaryItem[],
@@ -230,7 +233,8 @@ export function resolveOrderedHosts(
 
   return Array.from(byId.values())
     .sort((left, right) => {
-      const rankDiff = getHostStatusOrder(left.host.status) - getHostStatusOrder(right.host.status);
+      const rankDiff =
+        Number(right.host.status === "online") - Number(left.host.status === "online");
       return rankDiff !== 0 ? rankDiff : left.index - right.index;
     })
     .map((entry) => entry.host);
@@ -338,10 +342,9 @@ export function getWorkspaceBadgeMeta(
 
 /** 모바일 한 줄 메타 표시용 짧은 한국어 상대 시간 포맷터. */
 export function formatRelativeTimeKo(
-  iso: string | null | undefined,
-  nowMs: number = Date.now(),
+  ts: number,
+  nowMs: number,
 ): string | null {
-  const ts = parseIsoMs(iso);
   if (ts <= 0) return null;
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
   if (diffSec < 60) return "방금";

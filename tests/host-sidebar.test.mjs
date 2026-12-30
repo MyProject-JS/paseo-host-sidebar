@@ -48,6 +48,16 @@ test("resolveOrderedHosts merges configured and discovered hosts with online hos
     ["srv_home", "srv_office", "srv_extra123456", "srv_laptop"],
   );
   assert.equal(ordered[2].label, "extra123");
+
+  const unreachable = [
+    { serverId: "srv_a", label: "A", status: "error" },
+    { serverId: "srv_b", label: "B", status: "connecting" },
+    { serverId: "srv_c", label: "C", status: "online" },
+  ];
+  assert.deepEqual(
+    mod.resolveOrderedHosts(unreachable, []).map((h) => h.serverId),
+    ["srv_c", "srv_a", "srv_b"],
+  );
 });
 
 test("compareWorkspaces prioritizes needs_input > failed > running > pinned > recent done", () => {
@@ -169,4 +179,31 @@ test("makeProjectGroupKey and parseProjectGroupKey round-trip safely", () => {
 
   const k2 = mod.makeProjectGroupKey("srv_1", null);
   assert.deepEqual(mod.parseProjectGroupKey(k2), { hostId: "srv_1", projectId: null });
+});
+
+test("isStaleWorkspace folds only old, unpinned, finished workspaces", () => {
+  const now = Date.parse("2026-12-30T00:00:00.000Z");
+  const old = {
+    indicator: "done",
+    pinnedAt: null,
+    lastPromptAt: "2026-12-20T00:00:00.000Z",
+    statusEnteredAt: null,
+    createdAt: "2026-12-01T00:00:00.000Z",
+  };
+  assert.equal(mod.isStaleWorkspace(old, now), true);
+  assert.equal(mod.isStaleWorkspace({ ...old, lastPromptAt: "2026-12-24T00:00:00.000Z" }, now), false);
+  assert.equal(mod.isStaleWorkspace({ ...old, pinnedAt: "2026-12-02T00:00:00.000Z" }, now), false);
+  assert.equal(mod.isStaleWorkspace({ ...old, indicator: "needs_input" }, now), false);
+  assert.equal(mod.isStaleWorkspace({ ...old, indicator: "running" }, now), false);
+  assert.equal(mod.isStaleWorkspace({ ...old, lastPromptAt: null, createdAt: null }, now), false);
+});
+
+test("formatRelativeTimeKo formats elapsed time and skips unknown times", () => {
+  const now = Date.parse("2026-12-30T00:00:00.000Z");
+  const minute = 60_000;
+  assert.equal(mod.formatRelativeTimeKo(0, now), null);
+  assert.equal(mod.formatRelativeTimeKo(now - 30_000, now), "방금");
+  assert.equal(mod.formatRelativeTimeKo(now - 5 * minute, now), "5분 전");
+  assert.equal(mod.formatRelativeTimeKo(now - 3 * 60 * minute, now), "3시간 전");
+  assert.equal(mod.formatRelativeTimeKo(now - 8 * 24 * 60 * minute, now), "8일 전");
 });
