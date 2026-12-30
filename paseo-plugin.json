@@ -1,0 +1,9 @@
+{
+  "id": "paseo-host-sidebar",
+  "name": "PC별 사이드바",
+  "description": "상단 PC 탭 고정 및 전체 보기에서 PC별 칸 나눔·접어두기(아코디언)를 지원하는 모바일·데스크톱 사이드바",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}
